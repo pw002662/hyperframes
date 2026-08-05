@@ -161,7 +161,7 @@ function handlePaste(
 
   const atT =
     sel && sel.elementKey === paste.elementKey
-      ? sel.t0
+      ? clamp(sel.t0, 0, paste.element.duration - clip.span)
       : clamp(state.currentTime - paste.element.start, 0, paste.element.duration - clip.span);
   const t1 = atT + clip.span;
   const inner = pastePoints(clip, paste.range, atT);
