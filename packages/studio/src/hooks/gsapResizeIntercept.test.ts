@@ -284,3 +284,100 @@ it("non-uniform drag commits scaleX/scaleY longhands", async () => {
   expect(serialized).toContain("scaleX");
   expect(serialized).toContain("scaleY");
 });
+
+/**
+ * The bug: the original box size was read only from the element's INLINE
+ * width, and a composition sizes its elements from the stylesheet. With no
+ * inline width the code fell back to a hardcoded 200, so the committed scale
+ * came out `real / 200` times too large. Dropping a 630px chip at 2391px wide
+ * left it rendering at 7532px, over three times where it was dropped, and the
+ * next drag compounded it.
+ */
+it("scales from the element's real box, not a hardcoded fallback", async () => {
+  const el = document.createElement("div");
+  el.id = "clip";
+  // Sized by a stylesheet, so it carries no inline width, and the draft
+  // recorded the box it measured instead.
+  el.setAttribute("data-hf-studio-original-box-width", "630");
+  el.setAttribute("data-hf-studio-original-box-height", "252");
+  document.body.append(el);
+  const selection = { id: "clip", selector: "#clip", element: el } as DomEditSelection;
+  const commitMutation = vi.fn();
+
+  await tryGsapResizeIntercept(
+    selection,
+    { width: 1260, height: 504 },
+    [keyframedScaleFixture()],
+    fakeIframe(el, { scaleX: 1, scaleY: 1 }),
+    commitMutation,
+  );
+
+  type Mutation = {
+    properties?: Record<string, number>;
+    keyframes?: Array<{ percentage: number; properties: Record<string, number> }>;
+  };
+  const committed = commitMutation.mock.calls
+    .map((call) => call[1] as Mutation)
+    .flatMap((mutation) => [
+      mutation.properties,
+      ...(mutation.keyframes ?? []).map((frame) => frame.properties),
+    ])
+    .filter((properties): properties is Record<string, number> => properties != null)
+    .find((properties) => properties.scale != null || properties.scaleX != null);
+
+  // Dropped at twice the element's own size, so the scale is about 2. The
+  // number that matters is that it is not the 6.3 which 1260/200 produced.
+  const scale = committed?.scale ?? committed?.scaleX ?? 0;
+  expect(scale).toBeCloseTo(2, 1);
+  expect(scale).toBeLessThan(3);
+});
+
+/**
+ * The bug: a uniform drag committed the `scale` shorthand into a tween whose
+ * keyframes already stated `scaleX`/`scaleY`. GSAP animates each property name
+ * independently, so the keyframe ran as `{ scaleX: 1, scaleY: 1, scale: 0.61 }`
+ * and the longhands won. The resize computed the right number, wrote it, and
+ * the element snapped straight back to its old size on release.
+ */
+it("does not mix the scale shorthand into a tween that speaks longhands", async () => {
+  const el = document.createElement("div");
+  el.id = "clip";
+  el.setAttribute("data-hf-studio-original-box-width", "630");
+  el.setAttribute("data-hf-studio-original-box-height", "252");
+  document.body.append(el);
+  const selection = { id: "clip", selector: "#clip", element: el } as DomEditSelection;
+  const longhandTween = {
+    ...scaleFromTween(),
+    keyframes: {
+      keyframes: [
+        { percentage: 0, properties: { scaleX: 1, scaleY: 1 } },
+        { percentage: 100, properties: { scaleX: 1.15, scaleY: 1.15 } },
+      ],
+    },
+  } as unknown as GsapAnimation;
+  const commitMutation = vi.fn();
+
+  // A uniform drop, so the old code took the shorthand branch and wrote
+  // `scale` into keyframes that already stated the longhands.
+  await tryGsapResizeIntercept(
+    selection,
+    { width: 384, height: 216 },
+    [longhandTween],
+    fakeIframe(el, { scaleX: 1, scaleY: 1 }),
+    commitMutation,
+  );
+
+  const frames = commitMutation.mock.calls
+    .map((call) => call[1] as { keyframes?: Array<{ properties: Record<string, number> }> })
+    .flatMap((mutation) => mutation.keyframes ?? []);
+  expect(frames.length).toBeGreaterThan(0);
+  for (const frame of frames) {
+    const names = Object.keys(frame.properties);
+    const hasShorthand = names.includes("scale");
+    const hasLonghand = names.includes("scaleX") || names.includes("scaleY");
+    expect(hasShorthand && hasLonghand).toBe(false);
+  }
+  // And the resize still lands: 384/630 is about 0.61.
+  const resized = frames.find((frame) => frame.properties.scaleX != null);
+  expect(resized?.properties.scaleX).toBeCloseTo(0.61, 1);
+});
